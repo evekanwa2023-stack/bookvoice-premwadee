@@ -110,6 +110,11 @@ header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1
 .sheet-head{display:flex;align-items:center;justify-content:space-between;padding:16px 20px 12px;border-bottom:1px solid var(--border);font-size:14px;font-weight:500;flex-shrink:0}
 .sheet-close{background:none;border:none;color:var(--muted);font-size:22px;cursor:pointer;line-height:1}
 .sheet-body{overflow-y:auto;flex:1;padding:8px 0}
+/* Drive browser stays above the on-screen keyboard (see syncDriveSheetToKeyboard) */
+#drive-browser-sheet.kb-open .sheet{height:100%;max-height:100% !important}
+#drive-browser-sheet.kb-short .drive-kb-hide{display:none !important}
+#drive-browser-sheet.kb-short .sheet-head{padding:8px 20px}
+#drive-folder-list{overscroll-behavior:contain}
 /* Drive browser */
 .drive-folder-item{display:flex;align-items:center;gap:12px;padding:10px 16px;cursor:pointer;border-bottom:1px solid var(--border);transition:background .12s}
 .drive-folder-item:hover{background:var(--surface2)}
@@ -729,7 +734,7 @@ body.theme-sepia{--bg:#f4ecd8;--surface:#ede0c4;--surface2:#e8d9b8;--border:#c9b
       <span id="drive-browser-title">📁 My Drive</span>
       <button class="sheet-close" onclick="closeDriveBrowser()">×</button>
     </div>
-    <div style="padding:6px 12px 0;display:flex;justify-content:space-between;align-items:center;gap:8px">
+    <div class="drive-kb-hide" style="padding:6px 12px 0;display:flex;justify-content:space-between;align-items:center;gap:8px">
       <span id="drive-browser-account" style="font-size:11px;color:var(--muted)"></span>
       <button class="btn ghost" style="padding:4px 10px;font-size:11px" onclick="switchDriveBrowseAccount()">🔁 Switch account</button>
     </div>
@@ -738,7 +743,7 @@ body.theme-sepia{--bg:#f4ecd8;--surface:#ede0c4;--surface2:#e8d9b8;--border:#c9b
         oninput="filterDriveFolders()"
         style="width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;color:var(--text);font-size:13px;outline:none;margin-bottom:8px"
         autocorrect="off" autocapitalize="off">
-      <div style="display:flex;gap:8px;padding-bottom:8px;flex-wrap:wrap">
+      <div class="drive-kb-hide" style="display:flex;gap:8px;padding-bottom:8px;flex-wrap:wrap">
         <select id="drive-folder-sort" onchange="applyDriveFolderSort()"
           style="flex:1;min-width:120px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:6px 6px;color:var(--text);font-size:12px">
           <option value="name-asc">Name A→Z</option>
@@ -5544,7 +5549,30 @@ async function openDriveBrowser() {
   openSheet('drive-browser-sheet');
   await renderDriveFolderList('root', 'My Drive');
 }
-function closeDriveBrowser() { closeSheet('drive-browser-sheet'); }
+function closeDriveBrowser() {
+  document.getElementById('drive-folder-search').blur();
+  closeSheet('drive-browser-sheet');
+  syncDriveSheetToKeyboard();
+}
+// iOS Safari does not shrink position:fixed elements when the keyboard opens, so a
+// bottom sheet ends up behind it. While the keyboard is up, fit the Drive overlay to
+// the visual viewport (the area that is actually visible above the keyboard).
+function syncDriveSheetToKeyboard() {
+  const ov = document.getElementById('drive-browser-sheet');
+  const vv = window.visualViewport;
+  if (!ov || !vv) return;
+  const layoutH = Math.max(window.innerHeight, document.documentElement.clientHeight);
+  const kb = ov.classList.contains('open') && layoutH - vv.height > 120;
+  ov.classList.toggle('kb-open', kb);
+  // Little room left: hide the account and sort rows so more results fit
+  ov.classList.toggle('kb-short', kb && vv.height < 450);
+  ov.style.top = kb ? vv.offsetTop + 'px' : '';
+  ov.style.height = kb ? vv.height + 'px' : '';
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', syncDriveSheetToKeyboard);
+  window.visualViewport.addEventListener('scroll', syncDriveSheetToKeyboard);
+}
 
 async function renderDriveFolderList(pid, pname) {
   driveIsGlobalSearch = false;
@@ -6084,4 +6112,4 @@ function attemptSilentAuth() {
 </script>
 </body>
 </html>
-<!-- Bookvoice-Premwadee v1.11 (from Bookvoice v3.3.48) | built 2026-11-24 -->
+<!-- Bookvoice-Premwadee v1.12 (from Bookvoice v3.3.48) | built 2026-11-30 -->
