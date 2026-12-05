@@ -812,6 +812,7 @@ body.theme-sepia{--bg:#f4ecd8;--surface:#ede0c4;--surface2:#e8d9b8;--border:#c9b
           </div>
           <button class="ctrl-btn" onclick="locateSentence()" title="Go to current sentence">◎</button>
         </div>
+        <div id="audio-preparation" hidden style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:12px;line-height:1.55;white-space:pre-line;overflow-wrap:anywhere"></div>
         <div class="player-row2">
           <button class="ctrl-btn" onclick="changeFontSize(-1)" style="width:28px;height:28px;font-size:11px;flex-shrink:0" title="Font size">A-</button>
           <button class="ctrl-btn" onclick="changeFontSize(1)" style="width:28px;height:28px;font-size:11px;flex-shrink:0" title="Font size">A+</button>
@@ -3011,6 +3012,48 @@ function silentBlobUrl(ms) {
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 }
 
+// Request state is separate from the audio promise: a pending promise may be
+// waiting on the voice service or retrying a failed request.
+const ttsRequestStates = new Map();
+function recordTtsRequest(key, state) {
+  ttsRequestStates.delete(key);
+  ttsRequestStates.set(key, state);
+  if (ttsRequestStates.size > 600) {
+    for (const [oldKey, value] of ttsRequestStates) {
+      if (value.phase === 'ready' || value.phase === 'failed') {
+        ttsRequestStates.delete(oldKey); break;
+      }
+    }
+  }
+}
+function setPreparationMessage(message, failed = false) {
+  const panel = document.getElementById('audio-preparation');
+  if (!panel) return;
+  panel.hidden = !message;
+  if (message) document.getElementById('player')?.classList.remove('hidden-player');
+  if (panel.textContent !== message) panel.textContent = message;
+  panel.style.color = failed ? '#e07070' : 'var(--muted)';
+}
+function updateAudioPreparation(ready, total, started, lastReady, keys) {
+  const seconds = Math.floor((Date.now() - started) / 1000);
+  const elapsed = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+  const retry = keys.map(k => ttsRequestStates.get(k)).filter(s =>
+    s && (s.phase === 'retrying' || (s.phase === 'waiting' && s.attempt > 1)));
+  const quiet = Math.floor((Date.now() - lastReady) / 1000);
+  let message = 'เตรียมเสียงก่อนอ่าน: พร้อม ' + ready + '/' + total + ' ส่วน · รอแล้ว ' + elapsed;
+  if (retry.length) {
+    const attempt = Math.max(...retry.map(s => s.attempt));
+    const max = Math.max(...retry.map(s => s.maxAttempts));
+    message += '\nคำขอก่อนหน้าไม่สำเร็จ กำลังลองใหม่ รอบ ' + attempt + '/' + max;
+  } else if (quiet >= 20) {
+    message += '\nยังรอบริการเสียงอยู่ ไม่มีเสียงเพิ่มมา ' + quiet + ' วินาที ยังไม่สรุปว่าล้มเหลว';
+  } else {
+    message += '\nกำลังดาวน์โหลดเสียงทั้งบทให้พร้อมก่อนเริ่มอ่าน';
+  }
+  message += '\nกดปุ่มพักเพื่อหยุดรอได้ เสียงที่พร้อมแล้วจะเก็บไว้';
+  setPreparationMessage(message);
+}
+
 async function fetchAudioBlob(text, retries = 1) {
   let finalText = applyPronunciation(text);
   let voice = (LANG_VOICES[langMode] || LANG_VOICES['en'])();
@@ -3043,7 +3086,9 @@ async function fetchAudioBlob(text, retries = 1) {
   // server recovers. English text keeps the old behaviour.
   const thai = isThaiDominant(finalText);
   const maxRetries = thai ? Math.max(retries, 5) : retries;
+  const requestKey = prewarmKey(text);
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    recordTtsRequest(requestKey, {phase: 'waiting', attempt: attempt + 1, maxAttempts: maxRetries + 1});
     try {
       // 30s (was 20s): the Colab server now retries stalled edge-tts calls
       // itself (up to 3 x 8s), so the app must wait long enough to see that.
@@ -3051,8 +3096,11 @@ async function fetchAudioBlob(text, retries = 1) {
       if (!r.ok) throw new Error('TTS fetch failed: ' + r.status);
       const blob = await r.blob();
       if (blob.size < 100) throw new Error('Empty audio blob');
+      recordTtsRequest(requestKey, {phase: 'ready'});
       return URL.createObjectURL(blob);
     } catch(e) {
+      recordTtsRequest(requestKey, {phase: attempt === maxRetries ? 'failed' : 'retrying',
+        attempt: Math.min(attempt + 2, maxRetries + 1), maxAttempts: maxRetries + 1});
       if (attempt === maxRetries) throw e;
       await new Promise(r => setTimeout(r, thai ? 1500 * (attempt + 1) : 500));
     }
@@ -3279,8 +3327,15 @@ async function prepareChapterForPlayback(startPara, mySession) {
     }
   } catch(e) {}
   let next = 0, ready = 0, timer;
-  const progress = () => { if (active()) setStatus('buffering',
-    'Preparing audio ' + ready + '/' + entries.length); };
+  const started = Date.now();
+  let lastReady = started, shownSecond = -1;
+  const requestKeys = paragraphs.slice(startPara).map(p => prewarmKey(p.text));
+  const progress = () => {
+    if (!active()) return;
+    setStatus('buffering', 'Preparing audio ' + ready + '/' + entries.length);
+    if (typeof updateAudioPreparation === 'function')
+      updateAudioPreparation(ready, entries.length, started, lastReady, requestKeys);
+  };
   progress();
   const worker = async () => {
     while (active() && next < entries.length) {
@@ -3288,12 +3343,17 @@ async function prepareChapterForPlayback(startPara, mySession) {
       await getCachedAudio(entry);
       if (!active()) return;
       ready++;
+      lastReady = Date.now();
       progress();
     }
   };
   try {
     const cancelled = new Promise(resolve => {
-      timer = setInterval(() => { if (!active()) resolve(false); }, 100);
+      timer = setInterval(() => {
+        if (!active()) { resolve(false); return; }
+        const second = Math.floor((Date.now() - started) / 1000);
+        if (second !== shownSecond) { shownSecond = second; progress(); }
+      }, 100);
     });
     return await Promise.race([
       Promise.all([worker(), worker()]).then(() => active() && ready === entries.length),
@@ -3346,7 +3406,7 @@ async function playFromRun(startSentIdx) {
     } catch(e) {
       if (!isStopped && mySession === playSession) {
         stopReading();
-        showToast('Audio preparation failed — tap play to retry. Ready audio is kept.', 6000);
+        setStatus('failed', 'เตรียมเสียงไม่สำเร็จหลังลองซ้ำ กดเล่นเพื่อลองใหม่ เสียงที่พร้อมแล้วเก็บไว้ให้');
       }
       return;
     }
@@ -3761,7 +3821,9 @@ function clearSleepTimer(){ if(sleepTimer){clearTimeout(sleepTimer);sleepTimer=n
 // ── STATUS ──
 function setStatus(s, detail){
   const dot=document.getElementById('dot'),txt=document.getElementById('status-txt');
-  if(s==='speaking'){dot.className='dot on';txt.textContent='Reading...';}
+  if (s !== 'buffering' && typeof setPreparationMessage === 'function') setPreparationMessage('');
+  if(s==='failed'){dot.className='dot';txt.textContent='เตรียมเสียงไม่สำเร็จ';setPreparationMessage(detail, true);}
+  else if(s==='speaking'){dot.className='dot on';txt.textContent='Reading...';}
   else if(s==='buffering'){dot.className='dot';txt.textContent=detail || 'Preparing audio...';}
   else if(s==='paused'){dot.className='dot';txt.textContent='Paused';}
   else if(s==='done'){dot.className='dot';txt.textContent='Finished';}
@@ -4660,7 +4722,8 @@ function scheduleHide() {
   clearTimeout(hideTimeout);
   hideTimeout = setTimeout(() => {
     const player = document.getElementById('player');
-    if (player && !player.classList.contains('hidden')) {
+    if (player && !player.classList.contains('hidden') &&
+        document.getElementById('audio-preparation')?.hidden !== false) {
       player.classList.add('hidden-player');
       playerVisible = false;
     }
@@ -6212,4 +6275,4 @@ function attemptSilentAuth() {
 </script>
 </body>
 </html>
-<!-- Bookvoice-Premwadee v1.15 (from Bookvoice v3.3.48) | built 2026-12-05 -->
+<!-- Bookvoice-Premwadee v1.16 (from Bookvoice v3.3.48) | built 2026-12-05 -->
