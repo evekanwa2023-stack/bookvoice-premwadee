@@ -2629,7 +2629,7 @@ function firstParagraphTextsFromElement(root, nParas) {
 let prewarmTextCache = {};
 function prewarmKey(text) {
   const voice = (LANG_VOICES[langMode] || LANG_VOICES['en'])();
-  return voice + '|' + speed + '|' + text;
+  return 'tts-v1.13|' + voice + '|' + (localStorage.getItem('bv_th_voice') || 'th-TH-PremwadeeNeural') + '|' + speed + '|' + text;
 }
 
 async function prewarmNextChapterAudio(chIdx, preDiv) {
@@ -2654,6 +2654,9 @@ async function prewarmNextChapterAudio(chIdx, preDiv) {
     const firstPromise = fetchFirst();
     firstPromise.catch(() => {});
     nextChapterFirstAudioCache = { chapter: chIdx, text: txt, promise: firstPromise };
+    const warmRecord = nextChapterFirstAudioCache;
+    const warmSignature = prewarmKey(txt);
+    let warmFailed = false;
 
     // v3.3.41: a chapter opens with a heading/epigraph, so paragraph 0 is often
     // only a few seconds of audio — and paragraphs 1 and 2 used to be requested
@@ -2661,7 +2664,8 @@ async function prewarmNextChapterAudio(chIdx, preDiv) {
     // words waiting for them. Premwadee: warm the first NEXT_CHAPTER_WARM_PARAS paragraphs, two
     // requests at a time (kept below the current chapter's own preload so it is not starved).
     prewarmTextCache = {};
-    const texts = firstParagraphTextsFromElement(preDiv, NEXT_CHAPTER_WARM_PARAS);
+    const warmCount = isThaiDominant(chapters[chIdx]?.text || '') ? Infinity : NEXT_CHAPTER_WARM_PARAS;
+    const texts = firstParagraphTextsFromElement(preDiv, warmCount);
     let nextK = 1;
     const warmWorker = async () => {
       while (nextK < texts.length) {
@@ -2674,10 +2678,14 @@ async function prewarmNextChapterAudio(chIdx, preDiv) {
         const p = fetchAudioBlob(texts[k]);
         prewarmTextCache[key] = p;
         p.catch(() => { delete prewarmTextCache[key]; });
-        try { await p; } catch(e) {}
+        try { await p; } catch(e) { warmFailed = true; }
       }
     };
-    firstPromise.catch(() => {}).then(() => Promise.all([warmWorker(), sleepMs(400).then(warmWorker)]));
+    firstPromise.then(() => Promise.all([warmWorker(), sleepMs(400).then(warmWorker)]))
+      .then(() => {
+        if (!warmFailed && nextChapterFirstAudioCache === warmRecord &&
+            warmSignature === prewarmKey(txt)) warmRecord.fullyPrepared = true;
+      }).catch(() => {});
   } catch(e) {}
 }
 
@@ -2916,6 +2924,14 @@ function isThaiDominant(text) {
   return th >= latin;
 }
 
+// A standalone chapter/footnote number inherits the Thai chapter language.
+// English chapters keep their selected English voice and number pronunciation.
+function useThaiTts(text) {
+  if (isThaiDominant(text)) return true;
+  if (!/[0-9๐-๙]/.test(text) || /[\p{L}]/u.test(text)) return false;
+  return isThaiDominant(chapters[currentChapter]?.text || '');
+}
+
 const TH_DIGIT_WORDS = ['ศูนย์','หนึ่ง','สอง','สาม','สี่','ห้า','หก','เจ็ด','แปด','เก้า'];
 const TH_PLACE_WORDS = ['','สิบ','ร้อย','พัน','หมื่น','แสน'];
 
@@ -2982,7 +2998,7 @@ function thaiBreathPauses(text) {
 }
 
 function thaiTtsPrep(text) {
-  return isThaiDominant(text) ? thaiizeNumbers(thaiBreathPauses(text)) : text;
+  return useThaiTts(text) ? thaiizeNumbers(thaiBreathPauses(text)) : text;
 }
 
 function silentBlobUrl(ms) {
@@ -3053,7 +3069,7 @@ let audioPreloadToken = 0;
 
 function audioCacheKey(entrySentIdx) {
   const voice = (LANG_VOICES[langMode] || LANG_VOICES['en'])();
-  return currentChapter + '|' + langMode + '|' + voice + '|' + speed + '|' + entrySentIdx;
+  return currentChapter + '|tts-v1.13|' + langMode + '|' + voice + '|' + (localStorage.getItem('bv_th_voice') || 'th-TH-PremwadeeNeural') + '|' + speed + '|' + entrySentIdx;
 }
 
 // Reproduces the exact text playFrom() would fetch for a given entry sentence:
@@ -3230,6 +3246,72 @@ async function playFrom(startSentIdx) {
   finally { if (playFromActive === seq) playFromActive = 0; }
 }
 
+// Download every remaining Thai paragraph before playback. Completed blobs stay
+// in audioCache, so playback within this chapter needs no further TTS requests.
+async function prepareChapterForPlayback(startPara, mySession) {
+  const chapter = currentChapter, mode = langMode, rate = speed;
+  const signature = audioCacheKey(0);
+  const active = () => !isStopped && mySession === playSession &&
+    chapter === currentChapter && mode === langMode && rate === speed &&
+    signature === audioCacheKey(0);
+  const entries = paragraphs.slice(startPara).map(p => p.startIdx);
+  ++audioPreloadToken; // existing foreground workers finish their in-flight requests only
+  const pre = nextChapterFirstAudioCache;
+  if (startPara === 0 && pre && pre.chapter === chapter &&
+      paragraphs[0] && pre.text === paragraphs[0].text) {
+    const key = audioCacheKey(0);
+    if (!audioCache[key]) audioCache[key] = pre.promise.catch(e => {
+      delete audioCache[key]; throw e;
+    });
+  }
+  // Keep the audio element unlocked while we wait: iOS only allows play() right after a tap,
+  // and preparation can take minutes. A looping silent clip keeps that permission (and the
+  // background audio session) alive until the real paragraph is assigned.
+  const keepAudio = getBgAudio();
+  let silentUrl = null;
+  try {
+    // Preserve an already-playing, fully prepared chapter transition.
+    if (keepAudio.paused || keepAudio.ended || !keepAudio.src) {
+      silentUrl = silentBlobUrl(1000);
+      keepAudio.loop = true;
+      keepAudio.src = silentUrl;
+      keepAudio.play().catch(() => {});
+    }
+  } catch(e) {}
+  let next = 0, ready = 0, timer;
+  const progress = () => { if (active()) setStatus('buffering',
+    'Preparing audio ' + ready + '/' + entries.length); };
+  progress();
+  const worker = async () => {
+    while (active() && next < entries.length) {
+      const entry = entries[next++];
+      await getCachedAudio(entry);
+      if (!active()) return;
+      ready++;
+      progress();
+    }
+  };
+  try {
+    const cancelled = new Promise(resolve => {
+      timer = setInterval(() => { if (!active()) resolve(false); }, 100);
+    });
+    return await Promise.race([
+      Promise.all([worker(), worker()]).then(() => active() && ready === entries.length),
+      cancelled
+    ]);
+  } finally {
+    clearInterval(timer);
+    try {
+      // An older cancelled preparation must not pause a newer playback session.
+      if (silentUrl && keepAudio.src === silentUrl) {
+        keepAudio.loop = false;
+        keepAudio.pause();
+      }
+      if (silentUrl) URL.revokeObjectURL(silentUrl);
+    } catch(e) {}
+  }
+}
+
 async function playFromRun(startSentIdx) {
   isStopped = false;
   // Defense in depth: never let a highlight timer scheduled by a previous
@@ -3241,7 +3323,7 @@ async function playFromRun(startSentIdx) {
   if (!sessionStart) startStatsSession();
   const mySession = ++playSession;
   sentenceIndex = startSentIdx;
-  await requestWakeLock();
+  requestWakeLock().catch(() => {});
   buildParagraphs();
   setStatus('speaking');
 
@@ -3256,6 +3338,22 @@ async function playFromRun(startSentIdx) {
   if (sentences.length === 0) return; // gave up
 
   let pIdx = findParagraphForSentence(startSentIdx);
+  // Premwadee can stall longer than a paragraph plays. Buffer the remainder
+  // first rather than start a chapter that will run out of downloaded audio.
+  if (isThaiDominant(paragraphs.slice(pIdx).map(p => p.text).join(' '))) {
+    try {
+      if (!await prepareChapterForPlayback(pIdx, mySession)) return;
+    } catch(e) {
+      if (!isStopped && mySession === playSession) {
+        stopReading();
+        showToast('Audio preparation failed — tap play to retry. Ready audio is kept.', 6000);
+      }
+      return;
+    }
+    if (isStopped || mySession !== playSession) return;
+    warmNextChapter();
+  }
+  setStatus('speaking');
   const audio = getBgAudio();
 
   // For the FIRST paragraph, only fetch from the tapped sentence onwards
@@ -3482,7 +3580,8 @@ async function playFromRun(startSentIdx) {
       // detects the blob already playing and adopts it — see alreadyPlaying).
       try {
         const pre = nextChapterFirstAudioCache;
-        if (pre && pre.chapter === currentChapter + 1) {
+        if (pre && pre.chapter === currentChapter + 1 &&
+            (!isThaiDominant(chapters[currentChapter + 1]?.text || '') || pre.fullyPrepared)) {
           // v3.3.38: 50ms -> 400ms. If the prewarm is nearly done, waiting a
           // moment beats throwing it away and fetching the same text again.
           const earlyUrl = await Promise.race([pre.promise, sleepMs(400).then(() => null)]);
@@ -3660,9 +3759,10 @@ function setSleepChapter(){
 function clearSleepTimer(){ if(sleepTimer){clearTimeout(sleepTimer);sleepTimer=null;} }
 
 // ── STATUS ──
-function setStatus(s){
+function setStatus(s, detail){
   const dot=document.getElementById('dot'),txt=document.getElementById('status-txt');
   if(s==='speaking'){dot.className='dot on';txt.textContent='Reading...';}
+  else if(s==='buffering'){dot.className='dot';txt.textContent=detail || 'Preparing audio...';}
   else if(s==='paused'){dot.className='dot';txt.textContent='Paused';}
   else if(s==='done'){dot.className='dot';txt.textContent='Finished';}
 }
@@ -6112,4 +6212,4 @@ function attemptSilentAuth() {
 </script>
 </body>
 </html>
-<!-- Bookvoice-Premwadee v1.12 (from Bookvoice v3.3.48) | built 2026-11-30 -->
+<!-- Bookvoice-Premwadee v1.15 (from Bookvoice v3.3.48) | built 2026-12-05 -->
