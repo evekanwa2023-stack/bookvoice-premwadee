@@ -570,7 +570,31 @@ body.theme-sepia{--bg:#f4ecd8;--surface:#ede0c4;--surface2:#e8d9b8;--border:#c9b
         <button id="scope-book-btn" onclick="setRuleScope('book')" style="flex:1;padding:7px;border:none;border-radius:6px;font-size:12px;cursor:pointer;font-family:inherit;background:none;color:var(--muted)">This book only</button>
       </div>
       <button class="btn" style="width:100%;justify-content:center;margin-bottom:16px" onclick="addReplaceRule()">+ Add Rule</button>
-      <div style="font-size:11px;color:var(--muted);margin-bottom:8px;text-transform:uppercase;letter-spacing:.1em">Active Rules</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+        <span style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em">Active Rules</span>
+        <span style="display:flex;gap:6px">
+          <button type="button" onclick="toggleExportPanel()" style="padding:5px 10px;border:1px solid var(--border);border-radius:6px;background:none;color:var(--text);font-size:12px;cursor:pointer;font-family:inherit">⬇ Export</button>
+          <button type="button" onclick="document.getElementById('fr-import-file').click()" style="padding:5px 10px;border:1px solid var(--border);border-radius:6px;background:none;color:var(--text);font-size:12px;cursor:pointer;font-family:inherit">⬆ Import</button>
+        </span>
+        <input type="file" id="fr-import-file" accept=".json,application/json" style="display:none" onchange="importRulesFile(this)">
+      </div>
+      <div id="fr-export-panel" style="display:none;flex-direction:column;gap:8px;background:var(--surface2);border-radius:8px;padding:10px 12px;margin-bottom:10px;font-size:13px">
+        <label style="display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px">Which rules
+          <select id="fr-exp-scope" onchange="updateExportPanel()" style="background:var(--surface);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;padding:6px 8px;font-family:inherit">
+            <option value="cur">All: this book + all-books rules</option>
+            <option value="book">This book only</option>
+            <option value="every">Every rule (all books)</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px">Language
+          <select id="fr-exp-lang" onchange="updateExportPanel()" style="background:var(--surface);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;padding:6px 8px;font-family:inherit"></select>
+        </label>
+        <div style="display:flex;gap:8px">
+          <button type="button" id="fr-exp-go" onclick="exportRules()" class="btn" style="flex:1;justify-content:center">Export</button>
+          <button type="button" onclick="toggleExportPanel()" style="padding:6px 12px;border:1px solid var(--border);border-radius:8px;background:none;color:var(--muted);font-size:12px;cursor:pointer;font-family:inherit">Cancel</button>
+        </div>
+      </div>
+      <div id="fr-lang-filter" style="display:none;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
       <div id="fr-rules" style="display:flex;flex-direction:column;gap:6px"></div>
     </div>
   </div>
@@ -2317,23 +2341,166 @@ function addReplaceRule() {
 function renderRules() {
   const el = document.getElementById('fr-rules');
   el.innerHTML = '';
+  renderRuleLangChips();
   if (!pronounceRules.length) {
     el.innerHTML = '<p style="font-size:12px;color:var(--muted)">No rules yet.</p>';
     return;
   }
   pronounceRules.forEach((rule, i) => {
+    const lang = ruleLang(rule);
+    if (ruleLangFilter !== 'all' && lang !== ruleLangFilter) return;
+    const langTag = ruleLangFilter === 'all' && ruleLangChipsShown
+      ? '<span style="font-size:10px;border:1px solid var(--border);color:var(--muted);border-radius:6px;padding:1px 6px;flex-shrink:0">' + ruleLangShort(lang) + '</span>' : '';
     const scopeTag = rule.scope === 'global'
       ? '<span style="font-size:10px;background:var(--accent-dim);color:var(--accent);border-radius:6px;padding:1px 6px;flex-shrink:0">All books</span>'
       : '<span style="font-size:10px;background:rgba(122,171,138,.15);color:var(--green);border-radius:6px;padding:1px 6px;flex-shrink:0;max-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escHtml(rule.book||'') + '">This book</span>';
     const row = document.createElement('div');
     row.id = 'rule-row-' + i;
     row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--surface2);border-radius:8px;font-size:13px';
-    row.innerHTML = scopeTag +
+    row.innerHTML = langTag + scopeTag +
       `<span style="flex:1;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">"${escHtml(rule.find)}" → "${escHtml(zwOut(rule.replace))}"</span>` +
       `<button onclick="editRule(${i})" style="background:none;border:1px solid var(--border);border-radius:6px;color:var(--muted);font-size:12px;cursor:pointer;flex-shrink:0;padding:4px 10px">Edit</button>` +
       `<button onclick="deleteRule(${i})" style="background:none;border:1px solid var(--border);border-radius:6px;color:var(--muted);font-size:12px;cursor:pointer;flex-shrink:0;padding:4px 10px">Del</button>`;
     el.appendChild(row);
   });
+}
+
+// Rule languages: taken from the Find text itself (Thai letters -> Thai, Latin -> English, ...), so
+// old rules need no migration and exported files stay unchanged. Only the list view uses it - the
+// rules are applied to the text exactly as before.
+let ruleLangFilter = 'all';
+let ruleLangChipsShown = false;
+const RULE_LANGS = [['th', 'ไทย', 'TH'], ['en', 'English', 'EN'], ['zh', '中文', 'ZH'], ['other', 'อื่นๆ', '…']];
+function ruleLang(rule) {
+  const f = rule.find || '';
+  if (/[\u0E00-\u0E7F]/.test(f)) return 'th';
+  if (/[A-Za-z]/.test(f)) return 'en';
+  if (/[\u3400-\u9FFF]/.test(f)) return 'zh';
+  return 'other';
+}
+function ruleLangShort(k) { const e = RULE_LANGS.find(x => x[0] === k); return e ? e[2] : '…'; }
+function setRuleLangFilter(k) { ruleLangFilter = k; renderRules(); }
+function renderRuleLangChips() {
+  const box = document.getElementById('fr-lang-filter');
+  if (!box) return;
+  const counts = { th: 0, en: 0, zh: 0, other: 0 };
+  pronounceRules.forEach(r => counts[ruleLang(r)]++);
+  const present = RULE_LANGS.filter(x => counts[x[0]] > 0);
+  ruleLangChipsShown = present.length > 1;
+  if (!ruleLangChipsShown) { ruleLangFilter = 'all'; box.style.display = 'none'; box.innerHTML = ''; return; }
+  if (ruleLangFilter !== 'all' && !counts[ruleLangFilter]) ruleLangFilter = 'all';
+  const chip = (k, label, n) => {
+    const on = ruleLangFilter === k;
+    return '<button type="button" onclick="setRuleLangFilter(\'' + k + '\')" style="padding:5px 12px;border-radius:14px;font-size:12px;cursor:pointer;font-family:inherit;border:1px solid ' +
+      (on ? 'var(--accent)' : 'var(--border)') + ';background:' + (on ? 'var(--accent)' : 'none') + ';color:' + (on ? '#13120f' : 'var(--muted)') + '">' + label + ' ' + n + '</button>';
+  };
+  box.style.display = 'flex';
+  box.innerHTML = chip('all', 'ทั้งหมด', pronounceRules.length) + present.map(x => chip(x[0], x[1], counts[x[0]])).join('');
+}
+
+// Export / import the whole rules list as a small JSON file (to move rules between the Emma and
+// Premwadee apps, or between devices). "{zw}" is written as visible text so no editor can strip it.
+function exportScopeRules(scope) {
+  if (scope === 'every') return pronounceRules.slice();
+  if (scope === 'book') return bookTitle ? pronounceRules.filter(r => r.scope === 'book' && r.book === bookTitle) : [];
+  return pronounceRules.filter(r => r.scope === 'global' || (bookTitle && r.book === bookTitle));
+}
+function toggleExportPanel() {
+  const p = document.getElementById('fr-export-panel');
+  if (!p) return;
+  if (p.style.display === 'flex') { p.style.display = 'none'; return; }
+  const scopeSel = document.getElementById('fr-exp-scope');
+  // no book open: "this book only" has nothing to export
+  scopeSel.querySelector('option[value="book"]').disabled = !bookTitle;
+  if (!bookTitle && scopeSel.value === 'book') scopeSel.value = 'cur';
+  p.style.display = 'flex';
+  updateExportPanel();
+}
+function updateExportPanel() {
+  const scope = document.getElementById('fr-exp-scope').value;
+  const langSel = document.getElementById('fr-exp-lang');
+  const pool = exportScopeRules(scope);
+  const counts = { th: 0, en: 0, zh: 0, other: 0 };
+  pool.forEach(r => counts[ruleLang(r)]++);
+  const keep = langSel.value || 'all';
+  langSel.innerHTML = '<option value="all">All languages (' + pool.length + ')</option>' +
+    RULE_LANGS.filter(x => counts[x[0]] > 0).map(x => '<option value="' + x[0] + '">' + x[1] + ' (' + counts[x[0]] + ')</option>').join('');
+  langSel.value = (keep === 'all' || counts[keep]) ? keep : 'all';
+  const n = langSel.value === 'all' ? pool.length : counts[langSel.value];
+  const go = document.getElementById('fr-exp-go');
+  go.textContent = 'Export ' + n + ' rule' + (n === 1 ? '' : 's');
+  go.disabled = !n;
+  go.style.opacity = n ? '1' : '.5';
+}
+function exportRules() {
+  const scope = document.getElementById('fr-exp-scope').value;
+  const lang = document.getElementById('fr-exp-lang').value;
+  const list = exportScopeRules(scope).filter(r => lang === 'all' || ruleLang(r) === lang);
+  if (!list.length) { showToast('No rules to export'); return; }
+  const data = {
+    app: 'bookvoice-rules',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    export: { scope, lang, book: scope === 'every' ? null : (bookTitle || null) },
+    rules: list.map(r => ({ find: r.find, replace: zwOut(r.replace || ''), scope: r.scope, book: r.book || null }))
+  };
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'bookvoice-rules-' + (lang === 'all' ? 'all' : lang) + '-' + new Date().toISOString().slice(0, 10) + '.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast('✓ Exported ' + list.length + ' rule' + (list.length === 1 ? '' : 's'));
+  document.getElementById('fr-export-panel').style.display = 'none';
+}
+
+function importRulesFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    try {
+      const d = JSON.parse(e.target.result);
+      const arr = Array.isArray(d) ? d : (d && (d.rules || d.pronounceRules));
+      if (!Array.isArray(arr)) throw new Error('no rules');
+      const incoming = [];
+      arr.forEach(r => {
+        if (!r || typeof r.find !== 'string' || !r.find.trim()) return;
+        const isBook = r.scope === 'book' && typeof r.book === 'string' && r.book;
+        incoming.push({
+          find: r.find.trim(),
+          replace: zwIn(String(r.replace == null ? '' : r.replace)),
+          scope: isBook ? 'book' : 'global',
+          book: isBook ? r.book : null
+        });
+      });
+      if (!incoming.length) throw new Error('empty');
+      const key = r => [r.find.toLowerCase(), r.scope, r.scope === 'book' ? r.book : ''].join('\u0001');
+      const have = new Map(pronounceRules.map(r => [key(r), r]));
+      const fresh = [], changed = [];
+      let same = 0;
+      incoming.forEach(r => {
+        const cur = have.get(key(r));
+        if (!cur) { fresh.push(r); have.set(key(r), r); }
+        else if (cur.replace === r.replace) same++;
+        else changed.push([cur, r]);
+      });
+      let useImported = false;
+      if (changed.length) {
+        useImported = confirm(changed.length + ' rule(s) already exist here with a different replacement.\n\nOK = use the imported replacement\nCancel = keep the ones already here');
+      }
+      if (useImported) changed.forEach(([cur, r]) => { cur.replace = r.replace; });
+      pronounceRules = pronounceRules.concat(fresh);
+      savePronounceRules();
+      renderRules();
+      showToast('✓ Imported: ' + fresh.length + ' new' + (changed.length ? ', ' + (useImported ? changed.length + ' updated' : changed.length + ' kept') : '') + (same ? ', ' + same + ' already there' : ''));
+    } catch (err) {
+      showToast('✗ Not a rules file');
+    }
+  };
+  reader.readAsText(file);
+  input.value = '';
 }
 
 function editRule(i) {
@@ -6275,4 +6442,4 @@ function attemptSilentAuth() {
 </script>
 </body>
 </html>
-<!-- Bookvoice-Premwadee v1.16 (from Bookvoice v3.3.48) | built 2026-12-05 -->
+<!-- Bookvoice-Premwadee v1.17 (from Bookvoice v3.3.48) | built 2026-12-08 -->
