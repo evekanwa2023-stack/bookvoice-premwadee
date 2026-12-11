@@ -111,6 +111,12 @@ header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1
 .sheet-close{background:none;border:none;color:var(--muted);font-size:22px;cursor:pointer;line-height:1}
 .sheet-body{overflow-y:auto;flex:1;padding:8px 0}
 /* Drive browser stays above the on-screen keyboard (see syncDriveSheetToKeyboard) */
+/* On-screen keyboard (see syncDriveSheetToKeyboard): while typing, the page and any open
+   sheet are fitted to the area above the keyboard, so bars and menus are not hidden behind it */
+body.kb-open{position:fixed;left:0;right:0;top:var(--vvt,0px);height:var(--vvh,100dvh)}
+body.kb-open #app,body.kb-open #library-screen{height:100%}
+.overlay.kb-fit{top:var(--vvt,0px);bottom:auto;height:var(--vvh,100%)}
+.overlay.kb-fit .sheet{max-height:100% !important}
 #drive-browser-sheet.kb-open .sheet{height:100%;max-height:100% !important}
 #drive-browser-sheet.kb-short .drive-kb-hide{display:none !important}
 #drive-browser-sheet.kb-short .sheet-head{padding:8px 20px}
@@ -5883,24 +5889,42 @@ function closeDriveBrowser() {
   closeSheet('drive-browser-sheet');
   syncDriveSheetToKeyboard();
 }
-// iOS Safari does not shrink position:fixed elements when the keyboard opens, so a
-// bottom sheet ends up behind it. While the keyboard is up, fit the Drive overlay to
-// the visual viewport (the area that is actually visible above the keyboard).
+// iOS Safari does not shrink the page or position:fixed elements when the keyboard opens, so the
+// reader's bottom bar (e.g. typing a speed) and bottom sheets end up behind it. While an editable
+// field is focused and the keyboard is up, fit the page and the open sheet(s) to the visual
+// viewport (the area actually visible above the keyboard). v3.3.56: generalised from the
+// Drive-only fix of v3.3.52 (the name is kept; closeDriveBrowser calls it).
+function kbEditableFocused() {
+  const a = document.activeElement;
+  if (!a) return false;
+  if (a.isContentEditable || a.tagName === 'TEXTAREA') return true;
+  return a.tagName === 'INPUT' && !/^(button|checkbox|radio|range|file|submit|reset|color|image)$/i.test(a.type || '');
+}
 function syncDriveSheetToKeyboard() {
-  const ov = document.getElementById('drive-browser-sheet');
   const vv = window.visualViewport;
-  if (!ov || !vv) return;
+  if (!vv) return;
   const layoutH = Math.max(window.innerHeight, document.documentElement.clientHeight);
-  const kb = ov.classList.contains('open') && layoutH - vv.height > 120;
-  ov.classList.toggle('kb-open', kb);
-  // Little room left: hide the account and sort rows so more results fit
-  ov.classList.toggle('kb-short', kb && vv.height < 450);
-  ov.style.top = kb ? vv.offsetTop + 'px' : '';
-  ov.style.height = kb ? vv.height + 'px' : '';
+  const kb = layoutH - vv.height > 120 && kbEditableFocused();
+  const root = document.documentElement.style;
+  root.setProperty('--vvh', vv.height + 'px');
+  root.setProperty('--vvt', vv.offsetTop + 'px');
+  document.body.classList.toggle('kb-open', kb);
+  document.querySelectorAll('.overlay').forEach(ov => ov.classList.toggle('kb-fit', kb && ov.classList.contains('open')));
+  const drive = document.getElementById('drive-browser-sheet');
+  if (drive) {
+    const dkb = kb && drive.classList.contains('open');
+    drive.classList.toggle('kb-open', dkb);
+    // Little room left: hide the account and sort rows so more results fit
+    drive.classList.toggle('kb-short', dkb && vv.height < 450);
+    drive.style.top = drive.style.height = '';
+  }
 }
 if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', syncDriveSheetToKeyboard);
   window.visualViewport.addEventListener('scroll', syncDriveSheetToKeyboard);
+  // moving between fields, or leaving one, does not always resize the viewport
+  document.addEventListener('focusin', () => setTimeout(syncDriveSheetToKeyboard, 60));
+  document.addEventListener('focusout', () => setTimeout(syncDriveSheetToKeyboard, 120));
 }
 
 async function renderDriveFolderList(pid, pname) {
@@ -6441,4 +6465,4 @@ function attemptSilentAuth() {
 </script>
 </body>
 </html>
-<!-- Bookvoice-Premwadee v1.18 (from Bookvoice v3.3.48) | built 2026-12-08 -->
+<!-- Bookvoice-Premwadee v1.19 (from Bookvoice v3.3.48) | built 2026-12-11 -->
